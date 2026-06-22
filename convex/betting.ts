@@ -226,14 +226,14 @@ async function requireYoungPlayer(ctx: QueryCtx | MutationCtx, playerId: Id<"pla
   return player;
 }
 
-async function hydrateMatch(ctx: QueryCtx, match: Doc<"matches">) {
-  const [homeTeam, awayTeam] = await Promise.all([
-    ctx.db.get(match.homeTeamId),
-    ctx.db.get(match.awayTeamId),
-  ]);
+function hydrateMatch(
+  match: Doc<"matches">,
+  teamsById: Map<Id<"teams">, Doc<"teams">>,
+) {
+  const homeTeam = teamsById.get(match.homeTeamId);
+  const awayTeam = teamsById.get(match.awayTeamId);
   return {
     ...match,
-    displayStatus: displayMatchStatus(match),
     homeTeam: homeTeam?.name ?? "Equipa removida",
     awayTeam: awayTeam?.name ?? "Equipa removida",
     homeTeamCode: homeTeam?.code,
@@ -355,34 +355,36 @@ export const dashboard = query({
   args: {},
   handler: async (ctx) => {
     const { userId } = await requireUser(ctx);
-    const matches = await ctx.db.query("matches").withIndex("kickoffAt").collect();
-    const bets = await ctx.db
-      .query("matchBets")
-      .withIndex("by_user", (q) => q.eq("userId", userId))
-      .collect();
-    const specialBet = await ctx.db
-      .query("specialBets")
-      .withIndex("by_user", (q) => q.eq("userId", userId))
-      .first();
-    const specialResult = await ctx.db.query("specialResults").first();
+    const [matches, bets, specialBet, specialResult, teamsRows] = await Promise.all([
+      ctx.db.query("matches").withIndex("kickoffAt").collect(),
+      ctx.db
+        .query("matchBets")
+        .withIndex("by_user", (q) => q.eq("userId", userId))
+        .collect(),
+      ctx.db
+        .query("specialBets")
+        .withIndex("by_user", (q) => q.eq("userId", userId))
+        .first(),
+      ctx.db.query("specialResults").first(),
+      ctx.db.query("teams").collect(),
+    ]);
 
     const betsByMatch = new Map(bets.map((bet) => [bet.matchId, bet]));
-    const matchRows = await Promise.all(
-      matches.map(async (match) => {
-        const hydrated = await hydrateMatch(ctx, match);
-        const bet = betsByMatch.get(match._id);
-        return {
-          ...hydrated,
-          bet: bet
-            ? {
-                homeScore: bet.homeScore,
-                awayScore: bet.awayScore,
-                points: scoreMatchBet(match, bet),
-              }
-            : null,
-        };
-      }),
-    );
+    const teamsById = new Map(teamsRows.map((team) => [team._id, team]));
+    const matchRows = matches.map((match) => {
+      const hydrated = hydrateMatch(match, teamsById);
+      const bet = betsByMatch.get(match._id);
+      return {
+        ...hydrated,
+        bet: bet
+          ? {
+              homeScore: bet.homeScore,
+              awayScore: bet.awayScore,
+              points: scoreMatchBet(match, bet),
+            }
+          : null,
+      };
+    });
 
     return {
       matches: matchRows,
@@ -457,24 +459,19 @@ export const playerProfile = query({
     const profileUser = await ctx.db.get(normalizedUserId);
     if (!profileUser || profileUser.isAnonymous) return null;
 
-    const [matches, bets, specialBet, specialResult, teamsRows, playersRows] =
-      await Promise.all([
-        ctx.db.query("matches").withIndex("kickoffAt").collect(),
-        ctx.db
-          .query("matchBets")
-          .withIndex("by_user", (q) => q.eq("userId", normalizedUserId))
-          .collect(),
-        ctx.db
-          .query("specialBets")
-          .withIndex("by_user", (q) => q.eq("userId", normalizedUserId))
-          .first(),
-        ctx.db.query("specialResults").first(),
-        ctx.db.query("teams").collect(),
-        ctx.db.query("players").collect(),
-      ]);
+    const [matches, bets, specialBet, specialResult] = await Promise.all([
+      ctx.db.query("matches").withIndex("kickoffAt").collect(),
+      ctx.db
+        .query("matchBets")
+        .withIndex("by_user", (q) => q.eq("userId", normalizedUserId))
+        .collect(),
+      ctx.db
+        .query("specialBets")
+        .withIndex("by_user", (q) => q.eq("userId", normalizedUserId))
+        .first(),
+      ctx.db.query("specialResults").first(),
+    ]);
 
-    const teamsById = new Map(teamsRows.map((team) => [team._id, team]));
-    const playersById = new Map(playersRows.map((player) => [player._id, player]));
     const betsByMatch = new Map(bets.map((bet) => [bet.matchId, bet]));
     const now = Date.now();
     const firstKickoffAt = matches.reduce<number | null>(
@@ -483,27 +480,83 @@ export const playerProfile = query({
       null,
     );
     const specialBetsAreClosed = firstKickoffAt !== null && firstKickoffAt <= now;
-
-    const visibleMatches = await Promise.all(
-      matches
-        .filter((match) => match.status === "finished" || match.kickoffAt <= now)
-        .map(async (match) => {
-          const hydrated = await hydrateMatch(ctx, match);
-          const bet = betsByMatch.get(match._id);
-          const points = scoreMatchBet(match, bet);
-          return {
-            ...hydrated,
-            bet: bet
-              ? {
-                  homeScore: bet.homeScore,
-                  awayScore: bet.awayScore,
-                  points,
-                  exact: isExactMatchBet(match, bet),
-                }
-              : null,
-          };
-        }),
+    const matchesToReveal = matches.filter(
+      (match) => match.status === "finished" || match.kickoffAt <= now,
     );
+
+    const referencedPlayerIds = new Set<Id<"players">>();
+    const referencedTeamIds = new Set<Id<"teams">>();
+    for (const match of matchesToReveal) {
+      referencedTeamIds.add(match.homeTeamId);
+      referencedTeamIds.add(match.awayTeamId);
+    }
+
+    function addPlayerIds(value: Id<"players"> | Array<Id<"players">> | undefined) {
+      if (value === undefined) return;
+      for (const id of Array.isArray(value) ? value : [value]) {
+        referencedPlayerIds.add(id);
+      }
+    }
+
+    function addTeamIds(value: Id<"teams"> | Array<Id<"teams">> | undefined) {
+      if (value === undefined) return;
+      for (const id of Array.isArray(value) ? value : [value]) {
+        referencedTeamIds.add(id);
+      }
+    }
+
+    if (specialBet && specialBetsAreClosed) {
+      addTeamIds(specialBet.worldCupWinnerTeamId);
+      addTeamIds(specialBet.mostGoalsTeamId);
+      addTeamIds(specialBet.fewestConcededTeamId);
+      addPlayerIds(specialBet.mvpPlayerId);
+      addPlayerIds(specialBet.youngMvpPlayerId);
+      addPlayerIds(specialBet.topScorerPlayerId);
+      addPlayerIds(specialBet.topAssisterPlayerId);
+
+      if (specialResult) {
+        addTeamIds(specialResult.worldCupWinnerTeamId);
+        addTeamIds(specialResult.mostGoalsTeamId);
+        addTeamIds(specialResult.fewestConcededTeamId);
+        addPlayerIds(specialResult.mvpPlayerId);
+        addPlayerIds(specialResult.youngMvpPlayerId);
+        addPlayerIds(specialResult.topScorerPlayerId);
+        addPlayerIds(specialResult.topAssisterPlayerId);
+      }
+    }
+
+    const referencedPlayers = (
+      await Promise.all(
+        Array.from(referencedPlayerIds, (playerId) => ctx.db.get(playerId)),
+      )
+    ).filter((player): player is Doc<"players"> => player !== null);
+    const playersById = new Map(referencedPlayers.map((player) => [player._id, player]));
+    for (const player of referencedPlayers) {
+      referencedTeamIds.add(player.teamId);
+    }
+
+    const referencedTeams = (
+      await Promise.all(Array.from(referencedTeamIds, (teamId) => ctx.db.get(teamId)))
+    ).filter((team): team is Doc<"teams"> => team !== null);
+    const teamsById = new Map(referencedTeams.map((team) => [team._id, team]));
+
+    const visibleMatches = matchesToReveal.map((match) => {
+      const hydrated = hydrateMatch(match, teamsById);
+      const bet = betsByMatch.get(match._id);
+      const points = scoreMatchBet(match, bet);
+      return {
+        ...hydrated,
+        displayStatus: displayMatchStatus(match),
+        bet: bet
+          ? {
+              homeScore: bet.homeScore,
+              awayScore: bet.awayScore,
+              points,
+              exact: isExactMatchBet(match, bet),
+            }
+          : null,
+      };
+    });
 
     const matchPoints = visibleMatches.reduce(
       (total, match) => total + (match.bet?.points ?? 0),
@@ -596,8 +649,8 @@ export const adminData = query({
       ctx.db.query("players").withIndex("name").collect(),
       ctx.db.query("specialResults").first(),
     ]);
-    const hydratedMatches = await Promise.all(matches.map((match) => hydrateMatch(ctx, match)));
     const teamsById = new Map(teamsRows.map((team) => [team._id, team]));
+    const hydratedMatches = matches.map((match) => hydrateMatch(match, teamsById));
 
     return {
       matches: hydratedMatches,

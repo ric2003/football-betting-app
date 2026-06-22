@@ -294,7 +294,7 @@ export function AdminPanel() {
   const matches = useMemo(
     () =>
       data
-        ? (data.matches as MatchRow[]).map((match) => ({
+        ? data.matches.map((match) => ({
             ...match,
             displayStatus: displayStatusForPortugalTime(match, now),
           }))

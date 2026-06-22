@@ -323,13 +323,19 @@ function sectionScheduleLabel(section: MatchSection, now: number) {
 
 export function Dashboard() {
   const { signOut } = useAuthActions();
+  const { activeView, setActiveView } = useActiveDashboardView();
   const user = useQuery(api.betting.currentUser);
   const data = useQuery(api.betting.dashboard);
-  const leaderboard = useQuery(api.betting.leaderboard);
-  const catalog = useQuery(api.betting.catalogOptions);
+  const leaderboard = useQuery(
+    api.betting.leaderboard,
+    activeView === "leaderboard" ? {} : "skip",
+  );
+  const catalog = useQuery(
+    api.betting.catalogOptions,
+    activeView === "specials" ? {} : "skip",
+  );
   const specialConfig = useQuery(api.betting.specialConfig);
   const saveSpecialBet = useMutation(api.betting.saveSpecialBet);
-  const { activeView, setActiveView } = useActiveDashboardView();
   const [openSections, setOpenSections] = useState<Set<string>>(() => new Set());
   const [specialMessage, setSpecialMessage] = useState("");
   const [savingSpecial, setSavingSpecial] = useState(false);
@@ -375,11 +381,11 @@ export function Dashboard() {
   const isLoading =
     user === undefined ||
     data === undefined ||
-    leaderboard === undefined ||
-    catalog === undefined ||
+    (activeView === "leaderboard" && leaderboard === undefined) ||
+    (activeView === "specials" && catalog === undefined) ||
     specialConfig === undefined;
   const matches = data
-    ? (data.matches as MatchRow[]).map((match) => ({
+    ? data.matches.map((match) => ({
         ...match,
         displayStatus: displayStatusForPortugalTime(match, now),
       }))
@@ -437,9 +443,10 @@ export function Dashboard() {
       </main>
     );
   }
-  if (!data || !catalog || !leaderboard || !specialConfig) return null;
+  if (!data || !specialConfig) return null;
   const dashboardData = data;
   const loadedSpecialConfig = specialConfig;
+  const leaderboardRows = leaderboard ?? [];
 
   const firstKickoffAt =
     matches.length > 0
@@ -450,13 +457,18 @@ export function Dashboard() {
       : null;
   const specialBetsAreOpen = firstKickoffAt === null || firstKickoffAt > now;
   const canUseSpecials =
+    !!catalog &&
     catalog.teams.length > 0 &&
     catalog.players.length > 0 &&
     youngPlayerOptions.length > 0 &&
     specialBetsAreOpen;
   const openSectionCount = openSections.size;
-  const teamLabelById = new Map(catalog.teams.map((option) => [String(option.id), option.label]));
-  const playerLabelById = new Map(catalog.players.map((option) => [String(option.id), option.label]));
+  const teamLabelById = new Map(
+    (catalog?.teams ?? []).map((option) => [String(option.id), option.label]),
+  );
+  const playerLabelById = new Map(
+    (catalog?.players ?? []).map((option) => [String(option.id), option.label]),
+  );
 
   function specialResultLabel(name: SpecialFieldName) {
     const resultValue = dashboardData.specialResult?.[name];
@@ -573,7 +585,7 @@ export function Dashboard() {
           <DashboardDock
             activeView={activeView}
             matchCount={matches.length}
-            leaderboardCount={leaderboard.length}
+            leaderboardCount={leaderboard?.length}
             specialPoints={data.specialPoints}
             onViewChange={setActiveView}
           />
@@ -636,11 +648,12 @@ export function Dashboard() {
                   <h2 className="text-xl font-semibold">Leaderboard</h2>
                 </div>
                 <div className="rounded-md bg-[#eef2eb] px-3 py-2 text-sm font-semibold text-[#52605a] transition-colors dark:bg-secondary dark:text-muted-foreground">
-                  {leaderboard.length} Jogador{leaderboard.length !== 1 ? "es" : ""}
+                  {leaderboardRows.length} Jogador
+                  {leaderboardRows.length !== 1 ? "es" : ""}
                 </div>
               </div>
               <div className="mt-5 grid gap-3">
-                {leaderboard.map((row, index) => (
+                {leaderboardRows.map((row, index) => (
                   <LeaderboardRow
                     key={row.userId}
                     row={row}
@@ -663,7 +676,7 @@ export function Dashboard() {
             </section>
           ) : null}
 
-          {activeView === "specials" ? (
+          {activeView === "specials" && catalog ? (
           <form
             onSubmit={onSpecialSubmit}
             className="rounded-lg border border-[#d7ded3] bg-white p-5 transition-colors dark:border-border dark:bg-card"
@@ -765,7 +778,7 @@ export function Dashboard() {
         <DashboardDock
           activeView={activeView}
           matchCount={matches.length}
-          leaderboardCount={leaderboard.length}
+          leaderboardCount={leaderboard?.length}
           specialPoints={data.specialPoints}
           onViewChange={setActiveView}
           compact
@@ -849,7 +862,7 @@ function DashboardDock({
 }: {
   activeView: DashboardView;
   matchCount: number;
-  leaderboardCount: number;
+  leaderboardCount?: number;
   specialPoints: number;
   onViewChange: (view: DashboardView) => void;
   compact?: boolean;
@@ -870,7 +883,10 @@ function DashboardDock({
       id: "leaderboard",
       label: "Leaderboard",
       eyebrow: "Classificação",
-      meta: `${leaderboardCount} Jogador${leaderboardCount !== 1 ? "es" : ""}`,
+      meta:
+        leaderboardCount === undefined
+          ? "Ver ranking"
+          : `${leaderboardCount} Jogador${leaderboardCount !== 1 ? "es" : ""}`,
       description: "Pontos e Ranking da Liga",
       icon: Crown,
       active: activeView === "leaderboard",
