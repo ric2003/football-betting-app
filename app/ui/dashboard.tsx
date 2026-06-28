@@ -7,6 +7,7 @@ import {
   ChevronDown,
   Crown,
   Flag,
+  History,
   ListChecks,
   Loader2,
   Lock,
@@ -101,6 +102,11 @@ type MatchSection = {
   title: string;
   order: number;
   matches: MatchRow[];
+};
+
+type SectionBuckets = {
+  activeSections: MatchSection[];
+  historySections: MatchSection[];
 };
 
 type SaveState = "idle" | "dirty" | "saving" | "saved" | "error";
@@ -296,18 +302,46 @@ function groupMatchSections(matches: MatchRow[]) {
     .toSorted((a, b) => a.order - b.order || a.title.localeCompare(b.title));
 }
 
+function splitMatchSections(sections: MatchSection[]): SectionBuckets {
+  return sections.reduce<SectionBuckets>(
+    (buckets, section) => {
+      const isHistory = section.matches.every(
+        (match) => match.displayStatus === "finished",
+      );
+      if (isHistory) {
+        buckets.historySections.push(section);
+      } else {
+        buckets.activeSections.push(section);
+      }
+      return buckets;
+    },
+    { activeSections: [], historySections: [] },
+  );
+}
+
 function sectionKeyForMatch(match: MatchRow) {
   return match.stage === "group" ? `group-${match.group ?? "?"}` : match.stage;
 }
 
 function nextRelevantSectionKey(matches: MatchRow[], now: number) {
+  const liveMatch = matches
+    .filter((match) => match.displayStatus === "live")
+    .toSorted((a, b) => b.kickoffAt - a.kickoffAt)[0];
+  if (liveMatch) return sectionKeyForMatch(liveMatch);
+
   const nextMatch = matches
     .filter((match) => match.kickoffAt >= now)
     .toSorted((a, b) => a.kickoffAt - b.kickoffAt)[0];
-  if (nextMatch) return sectionKeyForMatch(nextMatch);
+  return nextMatch ? sectionKeyForMatch(nextMatch) : null;
+}
 
-  const lastMatch = matches.toSorted((a, b) => b.kickoffAt - a.kickoffAt)[0];
-  return lastMatch ? sectionKeyForMatch(lastMatch) : null;
+function latestHistorySectionKey(sections: MatchSection[]) {
+  const latestSection = sections.toSorted((a, b) => {
+    const latestA = Math.max(...a.matches.map((match) => match.kickoffAt));
+    const latestB = Math.max(...b.matches.map((match) => match.kickoffAt));
+    return latestB - latestA || a.order - b.order || a.title.localeCompare(b.title);
+  })[0];
+  return latestSection?.key ?? null;
 }
 
 function sectionTypeLabel(section: MatchSection) {
@@ -391,7 +425,10 @@ export function Dashboard() {
       }))
     : [];
   const sections = groupMatchSections(matches);
-  const nextSectionKey = nextRelevantSectionKey(matches, now);
+  const { activeSections, historySections } = splitMatchSections(sections);
+  const nextSectionKey =
+    nextRelevantSectionKey(matches, now) ??
+    (activeSections.length === 0 ? latestHistorySectionKey(historySections) : null);
   const youngPlayerOptions = useMemo(() => {
     if (!catalog) return [];
     return "youngPlayers" in catalog && Array.isArray(catalog.youngPlayers)
@@ -619,15 +656,44 @@ export function Dashboard() {
                     Ainda não há jogos. Um admin pode criar equipas, jogadores e jogos.
                   </p>
                 ) : (
-                  sections.map((section) => (
-                    <MatchSectionPanel
-                      key={section.key}
-                      section={section}
-                      isOpen={openSections.has(section.key)}
-                      now={now}
-                      onToggle={() => toggleSection(section.key)}
-                    />
-                  ))
+                  <>
+                    {activeSections.map((section) => (
+                      <MatchSectionPanel
+                        key={section.key}
+                        section={section}
+                        isOpen={openSections.has(section.key)}
+                        now={now}
+                        onToggle={() => toggleSection(section.key)}
+                      />
+                    ))}
+
+                    {historySections.length > 0 ? (
+                      <div className="pt-3">
+                        <div className="mb-3 flex items-center gap-2 border-t border-[#edf1ea] pt-5 text-[#52605a] transition-colors dark:border-border dark:text-muted-foreground">
+                          <History size={16} className="text-[#16735f] dark:text-primary" />
+                          <h3 className="text-sm font-bold uppercase tracking-[0.18em]">
+                            Histórico
+                          </h3>
+                          <span className="text-xs font-semibold">
+                            {historySections.length} fase
+                            {historySections.length > 1 ? "s" : ""} concluída
+                            {historySections.length > 1 ? "s" : ""}
+                          </span>
+                        </div>
+                        <div className="space-y-3">
+                          {historySections.map((section) => (
+                            <MatchSectionPanel
+                              key={section.key}
+                              section={section}
+                              isOpen={openSections.has(section.key)}
+                              now={now}
+                              onToggle={() => toggleSection(section.key)}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
                 )}
                 {sections.length > 0 ? (
                   <p className="mt-4 text-xs font-medium text-[#52605a] dark:text-muted-foreground">
