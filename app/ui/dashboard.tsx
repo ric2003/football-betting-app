@@ -123,6 +123,10 @@ function getStoredDashboardView(): DashboardView {
   return isDashboardView(storedView) ? storedView : "games";
 }
 
+function monotonicNow() {
+  return typeof performance === "undefined" ? 0 : performance.now();
+}
+
 function useActiveDashboardView(): {
   activeView: DashboardView;
   setActiveView: (nextView: DashboardView) => void;
@@ -319,31 +323,6 @@ function splitMatchSections(sections: MatchSection[]): SectionBuckets {
   );
 }
 
-function sectionKeyForMatch(match: MatchRow) {
-  return match.stage === "group" ? `group-${match.group ?? "?"}` : match.stage;
-}
-
-function nextRelevantSectionKey(matches: MatchRow[], now: number) {
-  const liveMatch = matches
-    .filter((match) => match.displayStatus === "live")
-    .toSorted((a, b) => b.kickoffAt - a.kickoffAt)[0];
-  if (liveMatch) return sectionKeyForMatch(liveMatch);
-
-  const nextMatch = matches
-    .filter((match) => match.kickoffAt >= now)
-    .toSorted((a, b) => a.kickoffAt - b.kickoffAt)[0];
-  return nextMatch ? sectionKeyForMatch(nextMatch) : null;
-}
-
-function latestHistorySectionKey(sections: MatchSection[]) {
-  const latestSection = sections.toSorted((a, b) => {
-    const latestA = Math.max(...a.matches.map((match) => match.kickoffAt));
-    const latestB = Math.max(...b.matches.map((match) => match.kickoffAt));
-    return latestB - latestA || a.order - b.order || a.title.localeCompare(b.title);
-  })[0];
-  return latestSection?.key ?? null;
-}
-
 function sectionTypeLabel(section: MatchSection) {
   return section.key.startsWith("group-") ? "Grupo" : "Eliminatória";
 }
@@ -371,17 +350,55 @@ export function Dashboard() {
   const specialConfig = useQuery(api.betting.specialConfig);
   const saveSpecialBet = useMutation(api.betting.saveSpecialBet);
   const [openSections, setOpenSections] = useState<Set<string>>(() => new Set());
+  const [sectionsWereTouched, setSectionsWereTouched] = useState(false);
   const [specialMessage, setSpecialMessage] = useState("");
   const [savingSpecial, setSavingSpecial] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
+  const [originServerNow, setOriginServerNow] = useState<number | null>(null);
+  const [clockTick, setClockTick] = useState(() => monotonicNow());
+  const serverNow = originServerNow ?? data?.serverNow;
+  const serverClock = useMemo(
+    () => ({
+      serverNow: serverNow ?? 0,
+      monotonicAt: monotonicNow(),
+    }),
+    [serverNow],
+  );
   const currentUserLeaderboardRowRef = useRef<HTMLAnchorElement>(null);
   const [currentUserLeaderboardRowIsVisible, setCurrentUserLeaderboardRowIsVisible] =
     useState(true);
   const { isCollapsed: rulesAreCollapsed, setRulesCollapsed } = useCollapsedGameRules();
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
+    const timer = window.setInterval(() => setClockTick(monotonicNow()), 1_000);
     return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    let isCancelled = false;
+
+    async function refreshOriginServerTime() {
+      try {
+        const response = await fetch(window.location.href, {
+          method: "HEAD",
+          cache: "no-store",
+        });
+        const dateHeader = response.headers.get("date");
+        if (!dateHeader) return;
+        const nextServerNow = Date.parse(dateHeader);
+        if (Number.isFinite(nextServerNow) && !isCancelled) {
+          setOriginServerNow(nextServerNow);
+        }
+      } catch {
+        // Keep using the Convex timestamp fallback if the origin does not expose a Date header.
+      }
+    }
+
+    void refreshOriginServerTime();
+    const timer = window.setInterval(refreshOriginServerTime, 15_000);
+    return () => {
+      isCancelled = true;
+      window.clearInterval(timer);
+    };
   }, []);
 
   async function onSpecialSubmit(event: FormEvent<HTMLFormElement>) {
@@ -418,6 +435,10 @@ export function Dashboard() {
     (activeView === "leaderboard" && leaderboard === undefined) ||
     (activeView === "specials" && catalog === undefined) ||
     specialConfig === undefined;
+  const now =
+    data === undefined
+      ? 0
+      : serverClock.serverNow + Math.max(0, clockTick - serverClock.monotonicAt);
   const matches = data
     ? data.matches.map((match) => ({
         ...match,
@@ -426,9 +447,8 @@ export function Dashboard() {
     : [];
   const sections = groupMatchSections(matches);
   const { activeSections, historySections } = splitMatchSections(sections);
-  const nextSectionKey =
-    nextRelevantSectionKey(matches, now) ??
-    (activeSections.length === 0 ? latestHistorySectionKey(historySections) : null);
+  const defaultOpenSections = new Set(activeSections.map((section) => section.key));
+  const visibleOpenSections = sectionsWereTouched ? openSections : defaultOpenSections;
   const youngPlayerOptions = useMemo(() => {
     if (!catalog) return [];
     return "youngPlayers" in catalog && Array.isArray(catalog.youngPlayers)
@@ -446,17 +466,6 @@ export function Dashboard() {
       }
     : null;
   const currentUserLeaderboardUserId = currentUserLeaderboardEntry?.row.userId;
-
-  useEffect(() => {
-    if (!nextSectionKey) return;
-    const timer = window.setTimeout(() => {
-      setOpenSections((current) => {
-        if (current.size > 0) return current;
-        return new Set([nextSectionKey]);
-      });
-    }, 0);
-    return () => window.clearTimeout(timer);
-  }, [nextSectionKey]);
 
   useEffect(() => {
     if (activeView !== "leaderboard" || !currentUserLeaderboardUserId) return;
@@ -499,7 +508,7 @@ export function Dashboard() {
     catalog.players.length > 0 &&
     youngPlayerOptions.length > 0 &&
     specialBetsAreOpen;
-  const openSectionCount = openSections.size;
+  const openSectionCount = visibleOpenSections.size;
   const teamLabelById = new Map(
     (catalog?.teams ?? []).map((option) => [String(option.id), option.label]),
   );
@@ -551,8 +560,9 @@ export function Dashboard() {
   }
 
   function toggleSection(sectionKey: string) {
+    setSectionsWereTouched(true);
     setOpenSections((current) => {
-      const next = new Set(current);
+      const next = new Set(sectionsWereTouched ? current : defaultOpenSections);
       if (next.has(sectionKey)) {
         next.delete(sectionKey);
       } else {
@@ -661,7 +671,7 @@ export function Dashboard() {
                       <MatchSectionPanel
                         key={section.key}
                         section={section}
-                        isOpen={openSections.has(section.key)}
+                        isOpen={visibleOpenSections.has(section.key)}
                         now={now}
                         onToggle={() => toggleSection(section.key)}
                       />
@@ -685,7 +695,7 @@ export function Dashboard() {
                             <MatchSectionPanel
                               key={section.key}
                               section={section}
-                              isOpen={openSections.has(section.key)}
+                              isOpen={visibleOpenSections.has(section.key)}
                               now={now}
                               onToggle={() => toggleSection(section.key)}
                             />

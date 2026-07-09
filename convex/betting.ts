@@ -91,9 +91,13 @@ function isExactMatchBet(match: Doc<"matches">, bet?: Doc<"matchBets">) {
   );
 }
 
-function displayMatchStatus(match: Doc<"matches">) {
+function displayMatchStatus(match: Doc<"matches">, now = Date.now()) {
   if (match.status === "finished") return "finished";
-  return match.kickoffAt <= Date.now() ? "live" : "scheduled";
+  return match.kickoffAt <= now ? "live" : "scheduled";
+}
+
+function matchBettingIsOpen(match: Doc<"matches">, now: number) {
+  return match.status === "scheduled" && match.kickoffAt > now;
 }
 
 function scoreSpecialBet(
@@ -355,6 +359,7 @@ export const dashboard = query({
   args: {},
   handler: async (ctx) => {
     const { userId } = await requireUser(ctx);
+    const now = Date.now();
     const [matches, bets, specialBet, specialResult, teamsRows] = await Promise.all([
       ctx.db.query("matches").withIndex("kickoffAt").collect(),
       ctx.db
@@ -387,6 +392,7 @@ export const dashboard = query({
     });
 
     return {
+      serverNow: now,
       matches: matchRows,
       specialBet,
       specialResult,
@@ -546,7 +552,7 @@ export const playerProfile = query({
       const points = scoreMatchBet(match, bet);
       return {
         ...hydrated,
-        displayStatus: displayMatchStatus(match),
+        displayStatus: displayMatchStatus(match, now),
         bet: bet
           ? {
               homeScore: bet.homeScore,
@@ -673,10 +679,11 @@ export const saveMatchBet = mutation({
   },
   handler: async (ctx, args) => {
     const { userId } = await requireUser(ctx);
+    const now = Date.now();
     const match = await ctx.db.get(args.matchId);
     if (!match) throw new Error("Jogo nao encontrado.");
-    if (match.status !== "scheduled" || match.kickoffAt <= Date.now()) {
-      throw new Error("So podes apostar em jogos agendados.");
+    if (!matchBettingIsOpen(match, now)) {
+      throw new Error("As apostas deste jogo fecharam no inicio do jogo.");
     }
     assertNonNegativeInteger(args.homeScore, "Resultado da casa");
     assertNonNegativeInteger(args.awayScore, "Resultado de fora");
@@ -691,7 +698,7 @@ export const saveMatchBet = mutation({
     const patch = {
       homeScore: args.homeScore,
       awayScore: args.awayScore,
-      updatedAt: Date.now(),
+      updatedAt: now,
     };
 
     if (existing) {
@@ -791,8 +798,9 @@ export const saveSpecialBet = mutation({
   args: specialArgs,
   handler: async (ctx, args) => {
     const { userId } = await requireUser(ctx);
+    const now = Date.now();
     const firstMatch = await ctx.db.query("matches").withIndex("kickoffAt").first();
-    if (firstMatch && firstMatch.kickoffAt <= Date.now()) {
+    if (firstMatch && firstMatch.kickoffAt <= now) {
       throw new Error("As apostas especiais fecharam no inicio do primeiro jogo.");
     }
 
@@ -802,7 +810,7 @@ export const saveSpecialBet = mutation({
       .query("specialBets")
       .withIndex("by_user", (q) => q.eq("userId", userId))
       .first();
-    const payload = { ...args, updatedAt: Date.now() };
+    const payload = { ...args, updatedAt: now };
 
     if (existing) {
       await ctx.db.patch(existing._id, payload);
